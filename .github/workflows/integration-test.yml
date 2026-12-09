@@ -13,18 +13,24 @@ permissions:
 
 jobs:
   integration-tests:
+    name: ${{ github.head_ref == 'singular-browser-matrix' && format('integration-tests ({0}, UAA {1})', matrix.browser, matrix.uaa.name) || 'integration-tests' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: ${{ github.head_ref == 'singular-browser-matrix' && fromJSON('["runner", "153.0.8010.52", "158.0.8127.88"]') || fromJSON('["runner"]') }}
+        uaa: ${{ github.head_ref == 'singular-browser-matrix' && fromJSON('[{"name":"Sep 30","ref":"0bf52bd8cc6323f3f2c7a7c6b5ffeb08e5e7a369"},{"name":"Dec 8","ref":"93e664b4c2f47061074d903140bc13db3a55cfe7"}]') || fromJSON('[{"name":"develop","ref":"develop"}]') }}
     steps:
       - name: Checkout uaa-singular
         uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Checkout cloudfoundry/uaa (develop)
+      - name: Checkout cloudfoundry/uaa
         uses: actions/checkout@v7
         with:
           repository: cloudfoundry/uaa
-          ref: develop
+          ref: ${{ matrix.uaa.ref }}
           path: uaa
           persist-credentials: false
 
@@ -97,14 +103,70 @@ jobs:
               "name": "Singular Test Client"
             }'
 
-      - name: Install dependencies and matching chromedriver
+      - name: Install dependencies and ChromeDriver for the runner browser
+        shell: bash
+        if: matrix.browser == 'runner'
         run: |
           npm ci
           CHROME_MAJOR=$(google-chrome --version | grep -oP '\d+' | head -1)
           npm install "chromedriver@${CHROME_MAJOR}" --no-save
+          google-chrome --version | tee -a "$GITHUB_STEP_SUMMARY"
+          node_modules/.bin/chromedriver --version | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Install an exact Chrome for Testing pair
+        if: matrix.browser != 'runner'
+        env:
+          CHROME_VERSION: ${{ matrix.browser }}
+        run: |
+          CHROMEDRIVER_SKIP_DOWNLOAD=true npm ci
+          browser_dir=$(mktemp -d "${RUNNER_TEMP}/singular-chrome.XXXXXX")
+          release="https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64"
+          for binary in chrome chromedriver; do
+            curl --fail --silent --show-error --location --retry 3 \
+              "${release}/${binary}-linux64.zip" --output "${browser_dir}/${binary}.zip"
+            unzip -q "${browser_dir}/${binary}.zip" -d "${browser_dir}"
+          done
+          chrome="${browser_dir}/chrome-linux64/chrome"
+          driver="${browser_dir}/chromedriver-linux64/chromedriver"
+          chrome_version=$("$chrome" --version)
+          driver_version=$("$driver" --version)
+          printf '%s\n' "$chrome_version" "$driver_version" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "${chrome_version##* }" == "$CHROME_VERSION" ]]
+          [[ "$driver_version" == "ChromeDriver ${CHROME_VERSION} "* ]]
+
+          jq --arg chrome "$chrome" --arg driver "$driver" '
+            .webdriver.server_path = $driver
+            | .test_settings.default.desiredCapabilities |= (
+                ."goog:chromeOptions" = (.chromeOptions + {binary: $chrome})
+                | del(.chromeOptions)
+              )
+          ' test/nightwatch.json > test/nightwatch.cft.json
+          mv test/nightwatch.cft.json test/nightwatch.json
 
       - name: Start singular app
         run: npm run start-singular-app
 
       - name: Run tests
+        if: github.head_ref != 'singular-browser-matrix'
         run: npm test
+
+      - name: Repeat integration tests
+        if: github.head_ref == 'singular-browser-matrix'
+        run: |
+          npm run build
+          npm run unit-test
+          attempts=10
+          failures=0
+          for ((attempt = 1; attempt <= attempts; attempt++)); do
+            echo "::group::Integration attempt ${attempt}/${attempts}"
+            if npm run integration-test; then
+              echo "Attempt ${attempt} passed"
+            else
+              echo "Attempt ${attempt} failed"
+              failures=$((failures + 1))
+            fi
+            echo "::endgroup::"
+          done
+          printf '**Integration results:** %d passed, %d failed out of %d attempts.\n' \
+            "$((attempts - failures))" "$failures" "$attempts" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$failures" == 0 ]]
