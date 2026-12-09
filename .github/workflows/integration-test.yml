@@ -131,7 +131,7 @@ jobs:
           chrome_version=$("$chrome" --version)
           driver_version=$("$driver" --version)
           printf '%s\n' "$chrome_version" "$driver_version" | tee -a "$GITHUB_STEP_SUMMARY"
-          [[ "${chrome_version##* }" == "$CHROME_VERSION" ]]
+          [[ "$(awk '{print $NF}' <<< "$chrome_version")" == "$CHROME_VERSION" ]]
           [[ "$driver_version" == "ChromeDriver ${CHROME_VERSION} "* ]]
 
           jq --arg chrome "$chrome" --arg driver "$driver" '
