@@ -1,5 +1,5 @@
 name: Ship Release
-run-name: "Ship ${{ github.event.inputs.release_type }} Release"
+run-name: "Ship ${{ inputs.resume_tag || inputs.release_type }} Release"
 
 on:
   workflow_dispatch:
@@ -13,6 +13,10 @@ on:
           - major
           - minor
           - patch
+      resume_tag:
+        description: 'Existing release tag to resume, for example v1.51.0'
+        required: false
+        type: string
 
 concurrency:
   group: ship-release
@@ -21,13 +25,40 @@ concurrency:
 jobs:
   release:
     name: Publish to npm and create GitHub Release
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       id-token: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ inputs.resume_tag != '' && '0' || '1' }}
+
+      - name: Verify release credential
+        env:
+          GH_TOKEN: ${{ secrets.CF_IDENTITY_RELEASE_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Set CF_IDENTITY_RELEASE_TOKEN to a cf-identity token with repository contents write access."
+            exit 1
+          fi
+          if [[ "$(gh api user --jq .login)" != "cf-identity" ]]; then
+            echo "::error::CF_IDENTITY_RELEASE_TOKEN must authenticate as cf-identity."
+            exit 1
+          fi
+
+      - name: Check out the release commit when resuming
+        if: inputs.resume_tag != ''
+        env:
+          VERSION_TAG: ${{ inputs.resume_tag }}
+        run: |
+          [[ "$VERSION_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          release_commit=$(git rev-parse --verify "refs/tags/${VERSION_TAG}^{commit}")
+          git merge-base --is-ancestor "$release_commit" HEAD
+          git checkout --detach "$release_commit"
 
       - uses: actions/setup-node@v7
         with:
@@ -44,26 +75,66 @@ jobs:
         run: npm run build
 
       - name: Configure git identity
+        if: inputs.resume_tag == ''
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "cf-identity"
+          git config user.email "11893521+cf-identity@users.noreply.github.com"
 
       - name: Bump version and tag
+        if: inputs.resume_tag == ''
         id: bump
         run: |
           NEW_VERSION=$(npm version "${{ github.event.inputs.release_type }}")
           echo "version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Publish to npm
-        run: npm publish --provenance
+      - name: Check npm release state
+        id: registry
+        env:
+          VERSION_TAG: ${{ inputs.resume_tag || steps.bump.outputs.version }}
+          RESUME_TAG: ${{ inputs.resume_tag }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          [[ "v${version}" == "$VERSION_TAG" ]]
+          metadata=$(mktemp)
+          status=$(curl --silent --show-error --retry 3 --output "$metadata" \
+            --write-out '%{http_code}' "https://registry.npmjs.org/uaa-singular/${version}")
+          case "$status" in
+            404) echo 'publish=true' >> "$GITHUB_OUTPUT" ;;
+            200)
+              if [[ -z "$RESUME_TAG" || "$(jq -r .gitHead "$metadata")" != "$(git rev-parse HEAD)" ]]; then
+                echo "::error::npm already has ${VERSION_TAG}. Verify the existing publication before continuing."
+                exit 1
+              fi
+              echo 'publish=false' >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::npm registry returned HTTP ${status}."
+              exit 1
+              ;;
+          esac
 
       - name: Push version bump commit and tag
+        if: inputs.resume_tag == ''
+        env:
+          GH_TOKEN: ${{ secrets.CF_IDENTITY_RELEASE_TOKEN }}
+          VERSION_TAG: ${{ steps.bump.outputs.version }}
         run: |
-          git push --atomic origin HEAD:main "${{ steps.bump.outputs.version }}"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push --atomic origin HEAD:refs/heads/main "refs/tags/${VERSION_TAG}"
+
+      - name: Publish to npm
+        if: steps.registry.outputs.publish == 'true'
+        run: npm publish --provenance
+
       - name: Create GitHub Release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.CF_IDENTITY_RELEASE_TOKEN }}
+          VERSION_TAG: ${{ inputs.resume_tag || steps.bump.outputs.version }}
         run: |
-          gh release create "${{ steps.bump.outputs.version }}" \
-            --title "${{ steps.bump.outputs.version }}" \
+          if gh release view "$VERSION_TAG" --json tagName --jq .tagName; then
+            exit 0
+          fi
+          gh release create "$VERSION_TAG" \
+            --title "$VERSION_TAG" \
+            --verify-tag \
             --generate-notes
